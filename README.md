@@ -1,41 +1,137 @@
 # Hacker News Discussion Radar
 
-## Overview
+A command-line tool that finds the Hacker News threads worth opening for a topic.
+It fetches the newest matching stories, ranks them by number of comments,
+removes duplicate submissions of the same article and shows the top 5.
 
-Your team is about to discuss AI agents. Build a tool that helps everyone find the Hacker News threads worth opening.
+## Architecture and principles
 
-## Input
+### Horizontal layered architecture
 
-Accept a search topic such as `AI agents`. If the topic is blank, ask for a topic.
+The code is organised in **horizontal layers**, one per technical responsibility.
+Each layer only calls the layer below it:
 
-Fetch only the first page of matching stories from the Hacker News Search API. Request the newest stories first and use the API’s default page size.
+```
+controller  ->  service  ->  repository  ->  HN Search API
+      \            |             /
+       '------> domain <--------'
+```
 
-## Output
+| Layer | Class | Responsibility |
+|---|---|---|
+| controller | `CliController` | Reads the topic, prints results and messages |
+| service | `StoryRadarService`, `StoryRanker` | Business rules: ranking, de-duplication, top 5 |
+| repository | `StoryRepository`, `HnApiStoryRepository` | Gets stories from the API (HTTP + JSON) |
+| domain | `Story`, `validation/SearchException` | The model and the domain error |
 
-Rank the stories by comment count, highest first. Break ties by placing newer stories first. If both values are equal, keep the API’s order.
+`App` is the composition root: it builds the objects and connects the layers.
 
-The same article can be submitted several times. If stories have the exact same external URL, keep only the highest-ranked submission. Keep each story without an external URL as a separate entry.
+I chose horizontal layers over vertical slices because the tool has a single
+feature. With one feature, slicing by feature would give one slice, so layers give
+a clearer separation.
 
-After removing duplicates, show up to five results. Include each story’s title, comment count, and link to its Hacker News discussion.
+### OOP
 
-Show a clear message when the search returns no stories. If the API request fails, tell the user the search could not be completed.
+- **Encapsulation**: fields are `private final` and are set only through constructors.
+  `Story` is an immutable `record`.
+- **Abstraction**: the service works with the `StoryRepository` interface and does not
+  know that HTTP or JSON exist.
+- **Polymorphism**: the same service runs with the real `HnApiStoryRepository` in
+  production and with fake repositories (lambdas) in tests.
 
-## Example
+### SOLID
 
-Say two results for `AI agents` link to the same article. One has 48 comments and the other has 12. Only the submission with 48 comments is eligible for the top five.
+- **S (Single Responsibility)**: each class has one reason to change. Output format →
+  controller, ranking rules → `StoryRanker`, API details → `HnApiStoryRepository`.
+- **O (Open/Closed)**: a new data source, such as a cache or another API, or a new
+  controller, such as a web endpoint, can be added without changing the service.
+- **L (Liskov Substitution)**: any `StoryRepository` implementation can replace another.
+  The tests rely on this.
+- **I (Interface Segregation)**: `StoryRepository` has a single method, only what the
+  service needs.
+- **D (Dependency Inversion)**: the service depends on an abstraction (`StoryRepository`),
+  not on a concrete class. Dependencies are passed through constructors.
 
-## API help
+### Design patterns
 
-- Base URL `https://hn.algolia.com/api/v1`
-- [Hacker News Search API documentation](https://hn.algolia.com/api)
+- **Repository**: `StoryRepository` hides where stories come from.
+- **Dependency Injection** (constructor injection, wired manually in `App`, no framework).
+- **Composition Root**: `App` is the only place where objects are created and connected.
+- **Strategy**: the ranking order is a `Comparator` (`StoryRanker.RANKING`), so the
+  ranking rule can be swapped independently of the de-duplication logic.
+- **Static Factory Method**: `App.createController(...)` builds the whole application.
+  The end-to-end tests reuse it with a different API URL.
+- **Test doubles (fakes)**: a fake repository and a local fake HTTP server let the
+  tests run without the real API.
 
-## Submission
+## How to run
 
-Use any programming language, framework, or libraries. A command-line tool or a small web app is fine.
+Requirements: Java 17+ and Maven.
 
-Submit your source code with a README that covers the following:
+```bash
+mvn package
+java -jar target/hackernews-radar.jar "AI agents"
+```
 
-- How to run the tool.
-- Your main implementation decisions and why you made them, including your choice of language and any libraries or frameworks you used.
-- The main challenges you encountered and how you handled them.
-- Whether you used AI during implementation. If you did, list the tools and models you used.
+If no topic is given, the tool asks for one.
+
+Run the tests:
+
+```bash
+mvn test                   # unit + end-to-end tests (no internet needed)
+mvn test -Dhn.live=true    # also calls the real Hacker News API
+```
+
+## Implementation decisions
+
+- **Java 17**: the language I am most comfortable with. It has a built-in HTTP client
+  and `record`s, so very few libraries are needed.
+- **Jackson** for parsing JSON, because Java has no built-in JSON parser.
+- **JUnit 5** for tests, **Maven** for building one runnable jar.
+- **Command-line tool**: the simplest way to cover the requirements and easy to review.
+- **API call**: `/search_by_date?tags=story&query=...` returns the newest stories first.
+  I do not send `page` or `hitsPerPage`, so the API returns its first page with the
+  default size.
+- **Ranking**: comment count (highest first), then creation time (newest first).
+  Java's `List.sort` is stable, so stories equal on both keep the API order.
+- **Duplicates**: I rank first, then keep only the first story for each exact URL,
+  which is always the highest-ranked one. Stories without a URL are never merged.
+  Duplicates are removed *before* taking the top 5.
+- **Structure**:
+  - `controller`: reads input and prints output
+  - `service`: ranking rules
+  - `repository`: calls the API
+  - `domain`: `Story`, plus `SearchException` in `domain/validation`
+
+  The service depends on a `StoryRepository` interface, so it can be tested without
+  the network.
+
+## Challenges
+
+- **Choosing the endpoint**: `/search` sorts by relevance, `/search_by_date` by date.
+  The task asks for newest first, so I used `/search_by_date`.
+- **Keeping API order on full ties**: solved by using a stable sort, and covered by a test.
+- **Missing data**: `num_comments` and `url` can be `null`. They are treated as
+  0 comments and "no external URL".
+- **Errors**: network errors, timeouts, non-200 responses and invalid JSON all show
+  one clear message: the search could not be completed.
+- **Testing without depending on live data**: the end-to-end tests run the whole app
+  against a local HTTP server that imitates the API.
+- **Real results**: comment counts are low because the newest stories have not had
+  time to get comments. Some results look off-topic because the API also matches
+  the URL, author and story text, not only the title.
+- **Writing an end-to-end test**: I wanted one test that runs the whole application
+  (controller → service → repository → HTTP → JSON → console output), not only the
+  separate classes. The problem was that real Hacker News data keeps changing (new stories are posted and comment counts grow all the time), so I could not check an exact output, and the test would fail without internet or when the API is down. I solved it by starting a small local HTTP server inside the test, using the `HttpServer` that comes with the JDK. It answers like the HN Search
+  API with JSON I control. To point the app at it, I added
+  `App.createController(apiBaseUrl, ...)`, which builds the app exactly like `main`
+  but with a different API URL. This let me check the exact request the app sends
+  (`/search_by_date?tags=story&query=...`), the exact printed output, and the error
+  cases (HTTP 500, invalid JSON, server not reachable). I also kept one optional test
+  against the real API, which only runs with `mvn test -Dhn.live=true`, as a final
+  check that the real integration works.
+
+## Use of AI
+
+Yes. I used **Claude (Anthropic), model Claude Opus 5.5**, through the Claude app,
+to help write the code, tests and this README. I reviewed, ran and tested the code myself.

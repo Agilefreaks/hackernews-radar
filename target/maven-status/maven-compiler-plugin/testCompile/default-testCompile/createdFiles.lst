@@ -1,0 +1,5 @@
+com/hnradar/e2e/HackerNewsRadarE2ETest.class
+com/hnradar/service/StoryRankerTest.class
+com/hnradar/controller/CliControllerTest.class
+com/hnradar/service/StoryRadarServiceTest.class
+com/hnradar/repository/HnApiStoryRepositoryTest.class
